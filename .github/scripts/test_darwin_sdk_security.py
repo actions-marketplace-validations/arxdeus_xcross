@@ -12,6 +12,8 @@ import tempfile
 import textwrap
 import unittest
 
+import integration_verdict
+
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTION = ROOT / ".github/actions/setup-darwin-sdk/action.yml"
@@ -370,12 +372,23 @@ class WorkflowSecurityTests(unittest.TestCase):
             self.assertEqual(any(j.startswith("compose-") for j in needs), name == "compose-verdict")
             self.assertIn("always() && needs.gate.outputs.run == 'true'", verdict)
             self.assertIn("needs.gate.outputs.trusted == 'true'", verdict)
-            for dependency in needs:
-                self.assertIn(f"needs.{dependency}.result", verdict)
-            self.assertIn("plan_invalid", verdict)
-            self.assertIn("expected=success", verdict)
-            self.assertIn('echo "passed=true" >> "$GITHUB_OUTPUT"', verdict)
+            suite = 'compose' if name == 'compose-verdict' else 'flutter'
+            self.assertCountEqual(needs, ('gate', *integration_verdict.SUITES[suite], *integration_verdict.SHARED))
         self.assertEqual(covered, set(jobs) - {"verdict", "compose-verdict", "simulator-report"})
+
+    def test_unavailable_runners_do_not_trigger_auto_cancellation(self):
+        source = (WORKFLOWS / "integration.yml").read_text()
+        self.assertNotIn("macos-outage:", source)
+        self.assertNotIn("runner_unavailable", source)
+        self.assertFalse((WORKFLOWS / 'ci-cancel-macos-outage.yml').exists())
+        self.assertIn("github.triggering_actor == 'github-actions[bot]' && format('recheck-{0}', github.run_id)", source)
+        recheck = (WORKFLOWS / 'ci-recheck.yml').read_text()
+        for required in ('types: [completed]', 'github.ref_protected', 'ref: ${{ github.sha }}',
+                         'workflow_run.run_attempt == 1', "workflow_run.conclusion == 'failure'",
+                         'persist-credentials: false', 'actions: write', 'checks: read', 'python3 -I'):
+            self.assertIn(required, recheck)
+        self.assertNotRegex(recheck, r'head_sha|download-artifact|/cancel|pull_request_target')
+        self.assertIn("exclude: ${{ fromJSON(needs.gate.outputs.trusted != 'true'", job(source, "native-host"))
 
     def test_grouped_cases_never_cache_or_upload_an_sdk(self):
         for case in ("compose-build-case", "scene-lifecycle-case", "cross-simulator-case"):

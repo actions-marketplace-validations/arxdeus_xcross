@@ -7,11 +7,13 @@ from copy import deepcopy
 from pathlib import Path
 
 import ci_status
+from integration_verdict import ALLOCATION_MESSAGE
 
 REPO = 'owner/repo'
 SHA = 'a' * 40
 MAIN = 'b' * 40
 TITLE = f'Approved integration #12 /check {SHA}'
+PR_TITLE = 'PR #12 integration'
 
 
 class Bridge(unittest.TestCase):
@@ -20,21 +22,22 @@ class Bridge(unittest.TestCase):
         self.pr = dict(number=12, state='open', draft=False,
                        base=dict(repo=repo, ref='main'), head=dict(repo=repo, ref='topic', sha=SHA))
         self.run = dict(id=101, run_number=20, run_attempt=2, workflow_id=7,
-                        path=ci_status.PATH, name='Integration Tests', event='pull_request',
+                        path=ci_status.PATH, name=PR_TITLE, event='pull_request',
                         repository=repo, head_repository=repo, pull_requests=[deepcopy(self.pr)],
                         head_sha=SHA, head_branch='topic', status='completed',
-                        conclusion='success', display_title='Topic')
+                        conclusion='success', display_title=PR_TITLE)
         self.event = dict(repository=repo, action='completed', workflow_run=self.run)
         self.jobs = [dict(name=name, run_id=101, run_attempt=2, status='completed',
                           conclusion='success', head_sha=SHA)
                      for name in ('Gate', 'Verdict', 'Compose verdict')]
         self.statuses = []
+        self.annotations = []
         self.posts = []
         self.live = {}
         self.compare = 'ahead'
 
     def fork(self):
-        self.run.update(event='issue_comment', display_title=TITLE, pull_requests=[],
+        self.run.update(event='issue_comment', name=TITLE, display_title=TITLE, pull_requests=[],
                         head_sha=MAIN, head_branch='main')
         self.pr['head']['repo'] = dict(id=2)
         for job in self.jobs:
@@ -50,7 +53,9 @@ class Bridge(unittest.TestCase):
             offset = 100 * (int(path.split('=')[-1]) - 1)
             return dict(total_count=len(self.jobs), jobs=self.jobs[offset:offset+100])
         return {
-            'actions/workflows/integration.yml': dict(path=ci_status.PATH, id=7),
+            'check-runs/4/annotations?per_page=100&page=1': self.annotations,
+            'actions/workflows/integration.yml': dict(path=ci_status.PATH, id=7,
+                                                      name='Integration Tests'),
             'actions/runs/101': {**self.run, **self.live},
             f'compare/{MAIN}...main': dict(status=self.compare),
             'pulls/12': self.pr,
@@ -106,7 +111,8 @@ class Bridge(unittest.TestCase):
             (self.pr, dict(draft=True)), (self.pr, dict(state='closed')),
             (self.pr['base'], dict(ref='other')), (self.pr['head'], dict(sha=MAIN)),
             (self.run, dict(conclusion='cancelled')), (self.live, dict(run_attempt=3)),
-            (self.live, dict(status='in_progress')), (self.jobs[0], dict(conclusion='skipped')),
+            (self.live, dict(status='in_progress')), (self.live, dict(workflow_id=8)),
+            (self.jobs[0], dict(conclusion='skipped')),
             (self.jobs[2], dict(run_attempt=3)), (self.jobs[1], dict(run_id=100)),
             (self.jobs[0], dict(run_attempt=0)), (self.jobs[1], dict(head_sha=MAIN)),
         ]:
@@ -149,6 +155,47 @@ class Bridge(unittest.TestCase):
         self.jobs[2]['conclusion'] = 'skipped'
         self.assertEqual(self.publish(), ['failure', 'failure'])
 
+    def test_no_runner_skip_preserves_verdict_results(self):
+        self.jobs.append(dict(self.jobs[1], name='macOS', runner_id=None, conclusion='skipped'))
+        self.assertEqual(self.publish(), ['success', 'success'])
+        for post in self.posts:
+            self.assertEqual(post['description'], 'Integration run #20 attempt 2')
+        self.statuses.clear()
+        self.run['conclusion'] = self.jobs[2]['conclusion'] = 'failure'
+        self.assertEqual(self.publish(), ['success', 'failure'])
+
+    def test_only_confirmed_first_attempt_allocation_failure_passes(self):
+        self.run.update(run_attempt=1, conclusion='failure')
+        for i, job in enumerate(self.jobs, 1):
+            job.update(id=i, run_attempt=1, steps=[])
+        self.jobs[1]['steps'].append(dict(name='Record skipped macOS jobs',
+                                          status='completed', conclusion='success'))
+        self.assertEqual(self.publish(), ['failure', 'failure'])
+        self.statuses.clear()
+        self.jobs.append(dict(self.jobs[0], id=4, name='Flutter AOT reference (macOS)',
+                              conclusion='failure', runner_id=0, runner_name='',
+                              labels=['macos-15'], check_run_url='/check-runs/4'))
+        self.assertEqual(self.publish(), ['failure', 'failure'])
+        self.statuses.clear()
+        self.annotations.append(dict(annotation_level='failure', message=ALLOCATION_MESSAGE))
+        self.assertEqual(self.publish(), ['success', 'success'])
+        self.statuses.clear()
+        self.jobs.append(dict(self.jobs[0], id=5, name='Linux', conclusion='failure'))
+        self.assertEqual(self.publish(), ['failure', 'failure'])
+        self.jobs.pop()
+        self.run['run_attempt'] = self.jobs[1]['run_attempt'] = 2
+        self.assertEqual(self.publish(), ['failure', 'failure'])
+
+    def test_legacy_runner_status_fences_older_events(self):
+        self.statuses.append(dict(context='Compose Integration Tests', state='pending',
+                                  description='Integration run #20 attempt 2: macOS runner unavailable'))
+        for number, attempt, expected in ((19, 9, []), (20, 1, []), (20, 3, ['success', 'success'])):
+            with self.subTest(number=number, attempt=attempt):
+                self.run.update(run_number=number, run_attempt=attempt)
+                for job in self.jobs:
+                    job['run_attempt'] = attempt
+                self.assertEqual(self.publish(), expected)
+
     def test_newer_attempt_and_partial_write_fence(self):
         self.run['conclusion'] = self.jobs[1]['conclusion'] = 'failure'
         self.assertEqual(self.publish(), ['failure', 'success'])
@@ -173,10 +220,12 @@ class Bridge(unittest.TestCase):
         for expected in ('workflow_run:', 'types: [completed]', 'ref: refs/heads/main',
                          'github.ref_protected', 'persist-credentials: false', 'concurrency:',
                          "workflow_run.conclusion == 'success'", "workflow_run.conclusion == 'failure'",
-                         'queue: max', 'cancel-in-progress: false', 'statuses: write'):
+                         'queue: max', 'cancel-in-progress: false', 'statuses: write',
+                         'actions: read', 'checks: read', 'python3 -I', '/.github/scripts/ci_status.py',
+                         '/.github/scripts/ci_recheck.py', '/.github/scripts/integration_verdict.py'):
             self.assertIn(expected, text)
-        for forbidden in ('pull_request:', 'issue_comment:', 'pull_request_target:',
-                          'download-artifact', 'head_sha', 'head_repository'):
+        for forbidden in ('pull_request:', 'issue_comment:', 'pull_request_target:', 'actions: write',
+                          "workflow_run.conclusion == 'cancelled'", 'download-artifact', 'head_sha', 'head_repository'):
             self.assertNotIn(forbidden, text)
 
 

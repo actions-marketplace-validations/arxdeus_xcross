@@ -4,8 +4,10 @@
 
 """Contracts for the native release and Full CI dependency graph."""
 
+import os
 import re
 import subprocess
+import tempfile
 import textwrap
 import unittest
 from pathlib import Path
@@ -26,7 +28,7 @@ class FullWorkflowTest(unittest.TestCase):
         self.assertIn("cron: '17 3 * * *'", HEADER)
         self.assertIn('value: ${{ jobs.verdict.outputs.verified }}', HEADER)
         self.assertCountEqual(HEADER.split('permissions:')[1].strip().split('\n  '),
-                              ['contents: read', 'actions: read', 'pull-requests: read'])
+                              ['contents: read', 'actions: read', 'checks: read', 'pull-requests: read'])
         self.assertNotIn('secrets:', JOBS)
 
     def test_calls_only_on_protected_main_or_release_push(self):
@@ -82,8 +84,19 @@ class FullWorkflowTest(unittest.TestCase):
         required.extend(f"needs.{suite}.result == 'success'" for suite in SUITES)
         self.assertCountEqual([term.strip() for term in condition.split('&&')], required)
         self.assertIn('verified: ${{ steps.verdict.outputs.verified }}', verdict)
-        self.assertIn('test "$PASSED" = true\n          echo "verified=$GITHUB_SHA" >> "$GITHUB_OUTPUT"', verdict)
         self.assertNotIn('continue-on-error', JOBS)
+
+    def test_only_passing_verdict_emits_verified_sha(self):
+        script = textwrap.dedent(BLOCKS['verdict'].split('        run: |\n')[1])
+        for passed, code, verified in [('true', 0, 'verified=example\n'), ('false', 1, '')]:
+            with self.subTest(passed=passed), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'output'
+                output.touch()
+                result = subprocess.run(['bash', '-e', '-c', script], capture_output=True, text=True,
+                                        env={**os.environ, 'PASSED': passed, 'GITHUB_SHA': 'example',
+                                             'GITHUB_OUTPUT': str(output)})
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(output.read_text(), verified)
 
 
 class ReleaseGraphTest(unittest.TestCase):
@@ -109,6 +122,7 @@ class ReleaseGraphTest(unittest.TestCase):
         self.assertIn('!github.event.deleted', jobs['preflight'])
         self.assertIn(MAIN, jobs['preflight'])
         self.assertIn('name: Full CI\n', jobs['full-ci'])
+        self.assertIn('checks: read', jobs['full-ci'])
         self.assertEqual(self.release.count('uses: ./.github/workflows/ci-full.yml'), 1)
         for name in ('full-ci', 'build', 'build-windows'):
             self.assertIn('needs: preflight\n', jobs[name])
@@ -131,6 +145,10 @@ class ReleaseGraphTest(unittest.TestCase):
         self.assertIn('Move the major tag', jobs['release'])
         self.assertIn('needs: release\n', jobs['website'])
         self.assertIn('ref: ${{ github.sha }}', jobs['website'])
+
+    def test_no_outage_flags_or_cancellation_holds(self):
+        for workflow in (HEADER + JOBS, self.release):
+            self.assertNotRegex(workflow, r'(?i)runner_unavailable|macos-outage|hold for macOS|await protected cancellation|sleep 480')
 
 
 if __name__ == '__main__':
