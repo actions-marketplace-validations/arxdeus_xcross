@@ -125,6 +125,8 @@ gh attestation verify xcross-linux-x64.tar.gz \
   --source-digest <commit-sha-from-the-release-notes>
 ```
 
+The xcross executables in the Windows archives also carry Authenticode signatures. See the [Code signing policy](code-signing-policy.md).
+
 ### Self-update
 
 `xcross update` refuses anything it can't verify:

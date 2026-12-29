@@ -374,6 +374,160 @@ jobs:
       needs.full-ci.result == 'success' && needs.full-ci.outputs.verified == github.sha
     uses: ./.github/workflows/ci-release-preflight.yml
 
+  # Authenticode signing through SignPath, see docs/code-signing-policy.md.
+  # Off until the SIGNPATH_ORGANIZATION_ID repository variable is set.
+  # Package publication does not wait for signing; GitHub release and website do.
+  # A person approves each release request in SignPath, the job waits for that.
+  # On a release tag, a signing failure or missing approval falls back
+  # to unsigned Windows binaries instead of failing the release pipeline.
+  # A manual run on main uses the test certificate and publishes nothing.
+  sign-windows:
+    name: Sign Windows executables
+    needs: [build-windows, verify-release]
+    if: >-
+      !cancelled() && needs.build-windows.result == 'success' &&
+      (needs.verify-release.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && vars.SIGNPATH_ORGANIZATION_ID != ''))
+    continue-on-error: ${{ github.event_name == 'push' }}
+    runs-on: windows-2022
+    # Five hours for the manual approval, plus 30 minutes for the other steps.
+    timeout-minutes: 330
+    outputs:
+      signed: ${{ steps.signed.outcome == 'success' && steps.signed.outputs.artifact-id != '' }}
+      artifact: ${{ steps.signed.outputs.artifact-id }}
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+      IS_RELEASE: ${{ github.event_name == 'push' }}
+
+    steps:
+      - name: Report disabled signing
+        if: env.SIGNPATH_ORGANIZATION_ID == ''
+        run: Write-Host '::warning::SIGNPATH_ORGANIZATION_ID is not set. Windows executables stay unsigned.'
+
+      - name: Checkout
+        if: env.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned archives
+        if: env.SIGNPATH_ORGANIZATION_ID != ''
+        # v8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: release-xcross-windows-*
+          path: unsigned
+          merge-multiple: true
+
+      - name: Verify build provenance of unsigned archives
+        if: env.SIGNPATH_ORGANIZATION_ID != '' && env.IS_RELEASE == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for asset in xcross-windows-x64.zip xcross-windows-arm64.zip; do
+            gh attestation verify "unsigned/$asset" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-digest "$GITHUB_SHA" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
+
+      # SignPath fetches the artifact from GitHub by id. Both architectures are
+      # submitted together in one request.
+      - name: Upload signing request
+        id: unsigned
+        if: env.SIGNPATH_ORGANIZATION_ID != ''
+        # v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: signpath-unsigned-windows
+          path: unsigned/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Resolve product version
+        id: version
+        if: env.SIGNPATH_ORGANIZATION_ID != ''
+        shell: bash
+        run: |
+          if [[ "$IS_RELEASE" == true ]]; then
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=unreleased" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sign with SignPath
+        id: signpath
+        if: env.SIGNPATH_ORGANIZATION_ID != ''
+        # v3.3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: xcross
+          signing-policy-slug: ${{ github.event_name == 'push' && 'release-signing' || 'test-signing' }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: false
+          parameters: |
+            version: ${{ toJSON(steps.version.outputs.value) }}
+
+      - name: Wait for manual approval in SignPath
+        if: env.SIGNPATH_ORGANIZATION_ID != ''
+        env:
+          REQUEST_ID: ${{ steps.signpath.outputs.signing-request-id }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          REQUEST_URL: ${{ steps.signpath.outputs.signing-request-web-url }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: python -I .github/scripts/wait_signpath.py
+
+      - name: Download the completed request
+        if: env.SIGNPATH_ORGANIZATION_ID != ''
+        env:
+          REQUEST_ID: ${{ steps.signpath.outputs.signing-request-id }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: python -I .github/scripts/download_signpath.py
+
+      - name: Verify signed archives
+        if: env.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          .github/scripts/verify_windows_signing.ps1 `
+            -Unsigned unsigned -Signed signed `
+            -RequireTrusted:($env:IS_RELEASE -eq 'true')
+
+      # Signing changes the digests, so the signed archives need their own
+      # attestation. The release job verifies it before publishing.
+      - name: Attest signed archives
+        if: env.SIGNPATH_ORGANIZATION_ID != '' && env.IS_RELEASE == 'true'
+        # v4.1.1
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373
+        with:
+          subject-path: signed/*.zip
+
+      - name: Upload signed archives
+        id: signed
+        if: env.SIGNPATH_ORGANIZATION_ID != ''
+        # v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: signed-xcross-windows
+          path: signed/*.zip
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Warn on signing failure
+        if: failure() && github.event_name == 'push'
+        run: Write-Host '::warning::Windows signing failed; release will fall back to unsigned Windows binaries.'
+
   packages:
     needs: verify-release
     permissions:
@@ -385,7 +539,10 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: verify-release
+    needs: [verify-release, sign-windows]
+    if: >-
+      !cancelled() && needs.verify-release.result == 'success' &&
+      needs.sign-windows.result != 'cancelled'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -399,11 +556,35 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download binaries
+      - name: Download Linux binaries
         # v8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          pattern: release-xcross-*
+          pattern: release-xcross-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download signed Windows archives
+        if: needs.sign-windows.outputs.signed == 'true' && needs.sign-windows.outputs.artifact != ''
+        # v8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.sign-windows.outputs.artifact }}
+          path: dist
+          merge-multiple: true
+
+      - name: Report unsigned Windows fallback
+        if: >-
+          vars.SIGNPATH_ORGANIZATION_ID != '' &&
+          (needs.sign-windows.outputs.signed != 'true' || needs.sign-windows.outputs.artifact == '')
+        run: echo '::warning::Windows signing did not produce verified signed archives; publishing unsigned Windows binaries.'
+
+      - name: Download unsigned Windows archives
+        if: needs.sign-windows.outputs.signed != 'true' || needs.sign-windows.outputs.artifact == ''
+        # v8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: release-xcross-windows-*
           path: dist
           merge-multiple: true
 
@@ -511,12 +692,12 @@ jobs:
           fi
           echo "$major -> $GITHUB_SHA ($RELEASE_TAG)"
 
-  # Runs only once everything above succeeded: binaries built and attested,
-  # the GitHub release published for the pushed tag. Rebuilds xcross.sh from
+  # Once the GitHub release is published, rebuild xcross.sh from
   # the website skeleton (arxdeus/xcross_website) plus docs/ at this tag.
   website:
     name: Publish xcross.sh
     needs: release
+    if: "!cancelled() && needs.release.result == 'success'"
     permissions:
       contents: write
     uses: ./.github/workflows/website.yml

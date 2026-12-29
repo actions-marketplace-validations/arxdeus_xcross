@@ -4,13 +4,19 @@
 
 """Contracts for the native release and Full CI dependency graph."""
 
+import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import wait_signpath
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / 'workflows'
 HEADER, JOBS = (WORKFLOWS / 'ci-full.yml').read_text().split('\njobs:\n')
@@ -127,7 +133,7 @@ class ReleaseGraphTest(unittest.TestCase):
         for name in ('full-ci', 'build', 'build-windows'):
             self.assertIn('needs: preflight\n', jobs[name])
         self.assertEqual(self.release.count('name: release-${{ matrix.asset }}'), 2)
-        self.assertIn('pattern: release-xcross-*\n', jobs['release'])
+        self.assertIn('pattern: release-xcross-linux-*\n', jobs['release'])
         self.assertIn('--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"', jobs['release'])
 
     def test_all_publishers_require_verified_commit_and_live_tag(self):
@@ -138,13 +144,67 @@ class ReleaseGraphTest(unittest.TestCase):
         self.assertIn('needs: [full-ci, build, build-windows]', gate)
         self.assertIn("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", gate)
         self.assertIn("needs.full-ci.result == 'success' && needs.full-ci.outputs.verified == github.sha", gate)
-        for name in ('release', 'packages'):
-            self.assertIn('needs: verify-release\n', jobs[name])
-            self.assertNotIn('always()', jobs[name])
+        self.assertIn('needs: verify-release\n', jobs['packages'])
+        self.assertNotIn('SIGNPATH', jobs['packages'])
+        self.assertNotIn('sign-windows', jobs['packages'])
+        self.assertNotIn('signed-xcross-windows', jobs['packages'])
+        self.assertNotIn('always()', jobs['packages'])
         self.assertIn('uses: ./.github/workflows/publish.yml', jobs['packages'])
+        self.assertIn('needs: [verify-release, sign-windows]\n', jobs['release'])
+        self.assertNotIn('SIGNPATH_API_TOKEN', jobs['release'])
+        self.assertNotIn('always()', jobs['release'])
         self.assertIn('Move the major tag', jobs['release'])
         self.assertIn('needs: release\n', jobs['website'])
         self.assertIn('ref: ${{ github.sha }}', jobs['website'])
+
+    def test_signing_waits_for_tests_and_verifies_both_archives(self):
+        sign = self.jobs['sign-windows']
+        self.assertIn('needs: [build-windows, verify-release]\n', sign)
+        self.assertIn("needs.verify-release.result == 'success'", sign)
+        self.assertIn("continue-on-error: ${{ github.event_name == 'push' }}\n", sign)
+        self.assertIn('wait-for-completion: false\n', sign)
+        self.assertIn('REQUEST_ID: ${{ steps.signpath.outputs.signing-request-id }}', sign)
+        self.assertRegex(sign, r'signpath/github-action-submit-signing-request@[0-9a-f]{40}\n')
+        self.assertIn("github.event_name == 'push' && 'release-signing' || 'test-signing'", sign)
+        self.assertIn('name: signed-xcross-windows\n', sign)
+        self.assertIn("signed: ${{ steps.signed.outcome == 'success' && steps.signed.outputs.artifact-id != '' }}", sign)
+        self.assertIn('artifact: ${{ steps.signed.outputs.artifact-id }}', sign)
+        # SignPath Foundation requires a person to approve every release.
+        self.assertNotIn('SIGNPATH_APPROVER_TOKEN', self.release)
+        wait = int(re.search(r'timeout-minutes: ([0-9]+)', sign)[1]) * 60
+        self.assertGreater(wait, wait_signpath.TIMEOUT)
+        stages = [
+            'gh attestation verify "unsigned/$asset"',
+            'signpath/github-action-submit-signing-request@',
+            'wait_signpath.py',
+            'download_signpath.py',
+            'verify_windows_signing.ps1',
+            'attest-build-provenance',
+            'name: signed-xcross-windows',
+        ]
+        offsets = [sign.index(step) for step in stages]
+        self.assertEqual(offsets, sorted(offsets))
+
+    def test_release_publishes_signed_windows_archives_directly(self):
+        for removed in ('submit-windows', 'approve-windows', 'replace-windows'):
+            self.assertNotIn(removed, self.jobs)
+        for removed in ('signpath-release', 'replace_windows_assets.py'):
+            self.assertNotIn(removed, self.release)
+        self.assertFalse((WORKFLOWS / 'signpath-complete.yml').exists())
+        release = self.jobs['release']
+        self.assertIn("needs.verify-release.result == 'success'", release)
+        self.assertIn("needs.sign-windows.result != 'cancelled'", release)
+        stages = [
+            'pattern: release-xcross-linux-*',
+            "if: needs.sign-windows.outputs.signed == 'true' && needs.sign-windows.outputs.artifact != ''",
+            'artifact-ids: ${{ needs.sign-windows.outputs.artifact }}',
+            "if: needs.sign-windows.outputs.signed != 'true' || needs.sign-windows.outputs.artifact == ''",
+            'pattern: release-xcross-windows-*',
+            'gh attestation verify "dist/$asset"',
+            'gh release create "$RELEASE_TAG"',
+        ]
+        offsets = [release.index(step) for step in stages]
+        self.assertEqual(offsets, sorted(offsets))
 
     def test_no_outage_flags_or_cancellation_holds(self):
         for workflow in (HEADER + JOBS, self.release):
