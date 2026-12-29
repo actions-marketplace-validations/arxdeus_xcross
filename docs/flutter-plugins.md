@@ -64,7 +64,7 @@ if let registrar = registry.registrar(forPlugin: "FLTSharedPreferencesPlugin") {
 
 It is isolated to the main actor, so plugins whose `register(with:)` is `@MainActor` compile. Plugins without a native `pluginClass` (facades like `path_provider`, pure-Dart or FFI-only packages) stay SwiftPM dependencies but get no import or registration call.
 
-With `-v`, the registrant logs each step to the device log: `[xcross] registered plugin <name> (<class>)`, failures, and a registration summary.
+With `-v`, the registrant logs each step to the device log: `[Runner] registered plugin <name> (<class>)`, failures, and a registration summary.
 
 Dart-side plugins that register through `dartPluginClass` are handled by the generated Dart plugin registrant, as in `flutter build`, so federated plugins work at first use.
 
@@ -138,6 +138,8 @@ xcross parses a subset of Ruby syntax rather than executing Ruby. For computed b
 
 By default xcross compiles the project's Runner target, including `AppDelegate.swift` and `SceneDelegate.swift` when present. Keep the Flutter plugin registration call in the project. xcross supplies a registrant for both SwiftPM and CocoaPods plugins in place of `GeneratedPluginRegistrant.m`.
 
+iOS 27 does not launch apps built with its SDK unless they use the UIScene lifecycle. `flutter build ios` migrates projects whose `AppDelegate` still matches Flutter's template by rewriting `AppDelegate` and `Info.plist`. xcross gives the app the same migration, but only for the build: your files stay as they are. If the project differs from the template, xcross warns and you migrate it by following [Flutter's guide](https://flutter.dev/to/uiscene-migration). To turn this off, set `enable-uiscene-migration: false` under `flutter: config:` in `pubspec.yaml`.
+
 If you set `XCROSS_RUNNER=shim`, the generic Objective-C runner replaces those sources. In that mode, initialize native SDKs in a plugin or from Dart.
 
 ### Other limits
@@ -153,7 +155,7 @@ If you set `XCROSS_RUNNER=shim`, the generic Objective-C runner replaces those s
 
 Check for a warning that a plugin declares native iOS code but has no manifest or podspec. Verify the package version and the platform directory (`darwin/` for `sharedDarwinSource: true`, otherwise `ios/`).
 
-Run with `-v` and read the `[xcross]` plugin registration lines in the device log.
+Run with `-v` and read the `[Runner]` plugin registration lines in the device log.
 
 </details>
 

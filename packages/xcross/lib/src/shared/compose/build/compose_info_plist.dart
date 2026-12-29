@@ -48,7 +48,7 @@ Map<String, Object?> composePlatformKeys(
 
 /// Scene delegate class the generated ObjC runner defines.
 @internal
-const composeSceneDelegateClassName = 'XcrossSceneDelegate';
+const composeSceneDelegateClassName = 'SceneDelegate';
 
 /// Scene configuration name the generated runner declares.
 @internal
